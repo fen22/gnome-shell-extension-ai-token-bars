@@ -82,21 +82,37 @@ function intFrom(value) {
     return Number.isFinite(number) ? number : 0;
 }
 
-function runCommand(argv) {
-    let proc = Gio.Subprocess.new(
-        argv,
-        Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
-    );
-    let [, stdout, stderr] = proc.communicate_utf8(null, null);
+function runCommand(argv, cancellable) {
+    return new Promise((resolve, reject) => {
+        let proc;
 
-    if (proc.get_exit_status() !== 0)
-        throw new Error((stderr || `${argv[0]} failed`).trim());
+        try {
+            proc = Gio.Subprocess.new(
+                argv,
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
+            );
+        } catch (error) {
+            reject(error);
+            return;
+        }
 
-    return (stdout || '').trim();
+        proc.communicate_utf8_async(null, cancellable, (source, result) => {
+            try {
+                let [, stdout, stderr] = source.communicate_utf8_finish(result);
+
+                if (source.get_exit_status() !== 0)
+                    throw new Error((stderr || `${argv[0]} failed`).trim());
+
+                resolve((stdout || '').trim());
+            } catch (error) {
+                reject(error);
+            }
+        });
+    });
 }
 
-function runSql(query) {
-    return runCommand([SQLITE, '-readonly', '-separator', '\t', CODEX_DB, query]);
+function runSql(query, cancellable) {
+    return runCommand([SQLITE, '-readonly', '-separator', '\t', CODEX_DB, query], cancellable);
 }
 
 function firstLineFields(output) {
@@ -104,20 +120,27 @@ function firstLineFields(output) {
     return line.split('\t');
 }
 
-function readJsonFile(path) {
-    if (!GLib.file_test(path, GLib.FileTest.EXISTS))
-        throw new Error(`${path} does not exist`);
+function readJsonFile(path, cancellable) {
+    return new Promise((resolve, reject) => {
+        let file = Gio.File.new_for_path(path);
 
-    let [ok, bytes] = GLib.file_get_contents(path);
+        file.load_contents_async(cancellable, (source, result) => {
+            try {
+                let [ok, bytes] = source.load_contents_finish(result);
 
-    if (!ok)
-        throw new Error(`Could not read ${path}`);
+                if (!ok)
+                    throw new Error(`Could not read ${path}`);
 
-    return JSON.parse(ByteArray.toString(bytes));
+                resolve(JSON.parse(ByteArray.toString(bytes)));
+            } catch (error) {
+                reject(error);
+            }
+        });
+    });
 }
 
-function latestTokenCountFromRollout(path) {
-    let output = runCommand([TAIL, '-n', '500', path]);
+async function latestTokenCountFromRollout(path, cancellable) {
+    let output = await runCommand([TAIL, '-n', '500', path], cancellable);
     let lines = output.split('\n');
 
     for (let i = lines.length - 1; i >= 0; i--) {
@@ -324,6 +347,8 @@ class AITokenBars extends PanelMenu.Button {
 
         this._refreshItem.connect('activate', () => this._refresh());
 
+        this._refreshInFlight = false;
+        this._refreshCancellable = null;
         this._refresh();
         this._timeoutId = GLib.timeout_add_seconds(
             GLib.PRIORITY_DEFAULT,
@@ -341,22 +366,44 @@ class AITokenBars extends PanelMenu.Button {
             this._timeoutId = 0;
         }
 
+        if (this._refreshCancellable) {
+            this._refreshCancellable.cancel();
+            this._refreshCancellable = null;
+        }
+
         super.destroy();
     }
 
     _refresh() {
-        this._refreshCodex();
-        this._refreshClaude();
+        if (this._refreshInFlight)
+            return;
+
+        this._refreshInFlight = true;
+        let cancellable = new Gio.Cancellable();
+        this._refreshCancellable = cancellable;
+
+        Promise.all([
+            this._refreshCodex(cancellable),
+            this._refreshClaude(cancellable),
+        ])
+            .catch(error => {
+                if (!cancellable.is_cancelled())
+                    log(`[${UUID}] refresh failed: ${error.message}`);
+            })
+            .finally(() => {
+                if (this._refreshCancellable === cancellable)
+                    this._refreshCancellable = null;
+
+                this._refreshInFlight = false;
+            });
     }
 
-    _refreshCodex() {
+    async _refreshCodex(cancellable) {
         try {
-            if (!GLib.file_test(CODEX_DB, GLib.FileTest.EXISTS))
-                throw new Error(`${CODEX_DB} does not exist`);
-
-            let latest = firstLineFields(runSql(
+            let latest = firstLineFields(await runSql(
                 "select rollout_path, (select count(*) from threads where archived = 0) " +
-                "from threads where archived = 0 order by updated_at desc limit 1;"
+                "from threads where archived = 0 order by updated_at desc limit 1;",
+                cancellable
             ));
 
             let rolloutPath = latest[0] || '';
@@ -365,7 +412,11 @@ class AITokenBars extends PanelMenu.Button {
             if (!rolloutPath)
                 throw new Error('Latest Codex thread has no rollout path');
 
-            let tokenCount = latestTokenCountFromRollout(rolloutPath);
+            let tokenCount = await latestTokenCountFromRollout(rolloutPath, cancellable);
+
+            if (cancellable.is_cancelled())
+                return;
+
             let rateLimits = tokenCount.rate_limits || {};
             let primary = rateLimits.primary || {};
 
@@ -379,6 +430,9 @@ class AITokenBars extends PanelMenu.Button {
             setInfoItemText(this._codexResetItem, `Resets in ${formatDuration(resetIn)}`);
             setInfoItemText(this._codexSessionsItem, `${openSessions} open session${openSessions === 1 ? '' : 's'}`);
         } catch (error) {
+            if (cancellable.is_cancelled())
+                return;
+
             log(`[${UUID}] Codex: ${error.message}`);
             this._setBar(this._codexBar, 0, COLORS.codex);
             setInfoItemText(this._codexStatusItem, `Codex usage unavailable: ${error.message}`);
@@ -387,9 +441,13 @@ class AITokenBars extends PanelMenu.Button {
         }
     }
 
-    _refreshClaude() {
+    async _refreshClaude(cancellable) {
         try {
-            let status = readJsonFile(CLAUDE_STATUS);
+            let status = await readJsonFile(CLAUDE_STATUS, cancellable);
+
+            if (cancellable.is_cancelled())
+                return;
+
             let now = GLib.DateTime.new_now_local().to_unix();
             let updatedAt = intFrom(status.updated_at);
             let age = updatedAt ? now - updatedAt : NaN;
@@ -447,6 +505,9 @@ class AITokenBars extends PanelMenu.Button {
                     : ''
             );
         } catch (error) {
+            if (cancellable.is_cancelled())
+                return;
+
             log(`[${UUID}] Claude: ${error.message}`);
             this._setBar(this._claudeBar, 0, COLORS.claude);
             setInfoItemText(this._claudeStatusItem, 'Claude usage unavailable: start Claude Code and send one prompt');
